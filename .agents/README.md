@@ -14,5 +14,5 @@ This directory contains persistent domain knowledge, reverse-engineered memory s
 ## Essential Invariants
 
 1. **Security**: Never write plaintext passwords or encryption keys to disk, logs, or un-wiped memory.
-2. **Elevated Execution**: Memory operations on `OSRO.exe` require Administrator privileges (embedded in [`ORLogin.manifest`](../ORLogin.manifest)).
-3. **State Detection**: Never rely on `OnlineAddress (0x010A2FB0)` or character name presence alone. Always check `InGameAddress (0x010DCCBC) == 1` and `ModeAddress (0x0107AA84) == 2`.
+2. **Elevated Execution**: Memory operations on `OSRO.exe` / `OsRO Midrate.exe` require Administrator privileges (embedded in [`ORLogin.manifest`](../ORLogin.manifest)).
+3. **State Detection**: Never rely on stale name/map strings or legacy `0x010A2FB0` / `0x010DCCBC` pointers alone. Always check the verified `CModeMgr` in-game flags (`0x00E43F98`/`0x00E43F9C` on Highrate, `0x00BF3000`/`0x00BF3004` on Midrate) documented in [`ro_memory_map.md`](knowledge/ro_memory_map.md).

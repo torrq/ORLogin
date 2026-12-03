@@ -176,6 +176,9 @@ fn make_key_lparam(vk: u16, key_down: bool) -> LPARAM {
 fn post_key_tap(hwnd: HWND, vk: u16, hold_ms: i32) {
     unsafe {
         let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(vk as usize), make_key_lparam(vk, true));
+        if vk == VK_RETURN.0 {
+            let _ = PostMessageW(hwnd, WM_CHAR, WPARAM('\r' as usize), make_key_lparam(vk, true));
+        }
         if hold_ms > 0 {
             thread::sleep(Duration::from_millis(hold_ms as u64));
         }
@@ -442,11 +445,12 @@ fn run_job(job: TyperJob) {
 
     if job.press_enter {
         unsafe {
-            if IsWindow(hwnd).as_bool() {
+            if IsWindow(hwnd).as_bool() && GetForegroundWindow() != hwnd {
                 let _ = SetForegroundWindow(hwnd);
+                thread::sleep(Duration::from_millis(30));
             }
         }
-        let reader = if job.target_pid != 0 {
+        let reader = if job.target_pid != 0 && job.expected_exe.eq_ignore_ascii_case("OSRO.exe") {
             ProcessReader::open(job.target_pid)
         } else {
             None
@@ -457,9 +461,22 @@ fn run_job(job: TyperJob) {
                 .and_then(|r| r.read_u32(CHAR_SELECT_UI_FLAG_ADDR))
                 .is_some_and(|v| v == 1)
         };
+        let send_return = || -> bool {
+            unsafe {
+                if !IsWindow(hwnd).as_bool() {
+                    return false;
+                }
+                if GetForegroundWindow() == hwnd {
+                    send_input_key_tap(VK_RETURN.0, hold);
+                } else {
+                    post_key_tap(hwnd, VK_RETURN.0, hold);
+                }
+            }
+            true
+        };
 
         thread::sleep(Duration::from_millis(delay.max(20) as u64));
-        if !tap_key(hwnd, job.method, VK_RETURN.0, 20, hold) {
+        if !send_return() {
             return;
         }
         if is_at_char_select() {
@@ -475,12 +492,9 @@ fn run_job(job: TyperJob) {
         unsafe {
             if GetForegroundWindow() != hwnd {
                 let _ = SetForegroundWindow(hwnd);
-            }
-            if GetForegroundWindow() == hwnd {
-                send_input_key_tap(VK_RETURN.0, hold);
-            } else if job.method == InputMethod::PostMessage {
-                post_key_tap(hwnd, VK_RETURN.0, hold);
+                thread::sleep(Duration::from_millis(15));
             }
         }
+        let _ = send_return();
     }
 }

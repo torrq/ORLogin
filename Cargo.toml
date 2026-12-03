@@ -1,6 +1,6 @@
 [package]
 name = "orlogin"
-version = "6.0.0"
+version = "7.0.0"
 edition = "2021"
 description = "Encrypted local vault and login helper for Oldschool Ragnarok Online (OSRO)"
 license = "MIT"
@@ -16,9 +16,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-resvg = { version = "0.45", default-features = false }
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 raw-window-handle = "0.6"
 crossbeam-channel = "0.5"
 serde = { version = "1.0", features = ["derive"] }
@@ -26,11 +24,15 @@ serde_json = "1.0"
 encoding_rs = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 
+[dev-dependencies]
+resvg = { version = "0.45", default-features = false }
+
 [dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

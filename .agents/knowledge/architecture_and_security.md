@@ -9,17 +9,13 @@
   - On destruction or lock, all memory is explicitly wiped via `SecureZeroMemory` before being unlocked and released.
   - Plaintext passwords in memory are shielded by Windows DPAPI `CryptProtectMemory(..., CRYPTPROTECTMEMORY_SAME_PROCESS)`.
   - When typing into the game, the password is decrypted into a locked `SecureBytes` struct for only the few milliseconds necessary for transmission, then wiped immediately by a RAII guard.
-  - ImGui text state, undo stack, and clipboard/deactivation backups are wiped using `Secure::WipeImGuiTextState()`.
+  - UI text state (`InputState`) is cleared on lock/submit/cancel, and sensitive strings are zeroized in memory (`zeroize::Zeroize` / `ProtectedSecret` / `SecureBytes`).
 - **System Locks**: Registered via `WTSRegisterSessionNotification`. When Windows locks (`WTS_SESSION_LOCK` / Win+L), `OnSessionLock()` triggers an immediate wipe and locks the vault.
 
 ## 2. Process & Memory Introspection
-- Target Process: `OSRO.exe` (32-bit x86 executable).
-- Memory Addresses (from ORTools Highrate):
-  - `OnlineAddress`: `0x010A2FB0` (u32; `> 0` means in-game).
-  - `NameAddress`: `0x010DF5D8` (char[24]; character name).
-  - `MapAddress`: `0x010D856C` (char[16]; map name).
-  - `CharSlotAddress`: `0x010DF5F6` (u8; selected slot).
-- Precondition Check: Prior to transmitting credentials, the target process memory is read. If `OnlineAddress > 0` (character is already logged in) and `requireLoginScreen` is active, the hotkey aborts to prevent sending passwords into the chatbox or game world.
+- Target Processes: `OSRO.exe` (Highrate) and `OsRO Midrate.exe` (Midrate), 32-bit x86 executables.
+- Memory Addresses: See [`ro_memory_map.md`](ro_memory_map.md) for the verified Highrate and Midrate `CModeMgr` in-game flags (`0x00E43F98`/`0x00E43F9C` HR; `0x00BF3000`/`0x00BF3004` MR), `g_windowMgr.focusWnd` -> `UIEditCtrl` pointers (`0x00F33CB8` HR; `0x00CE6CB8` MR), and character/map buffers.
+- Precondition Check: Prior to transmitting credentials, the target process memory is read. If the client is in-game (`ClientState::InGame`), typing is unconditionally blocked to prevent sending passwords into the chatbox or game world.
 
 ## 3. Input Injection
 - Supports both `PostMessageW` (direct window message queue injection using `WM_KEYDOWN`/`WM_KEYUP`/`WM_CHAR` with proper scan codes) and `SendInput` (hardware-level keyboard event injection).

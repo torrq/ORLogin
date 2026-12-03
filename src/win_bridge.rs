@@ -1,6 +1,5 @@
 use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::w;
@@ -20,37 +19,57 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, HWND_MESSAGE, MSG, SW_RESTORE, WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WTS_SESSION_LOCK,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, HWND_MESSAGE, MSG,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+    WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_HOTKEY, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_THICKFRAME,
+    WTS_SESSION_LOCK,
 };
 
 // `WDA_NONE = 0x0`, `WDA_EXCLUDEFROMCAPTURE = 0x11`
 const WDA_NONE_VAL: u32 = 0x0000_0000;
 const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x0000_0011;
 
-const HOTKEY_ID: i32 = 1001;
-const WM_APP_SET_HOTKEY: u32 = WM_APP + 1;
+/// Global hotkey ids registered on the bridge window.
+pub const HK_LOGIN: i32 = 1001;
+pub const HK_NEXT_ACCOUNT: i32 = 1002;
+pub const HK_PREV_ACCOUNT: i32 = 1003;
+/// Per-account hotkeys use `HK_ACCOUNT_BASE + account_index` (index into the vault account list).
+pub const HK_ACCOUNT_BASE: i32 = 2000;
+const WM_APP_SYNC_HOTKEYS: u32 = WM_APP + 1;
+
+/// One global hotkey to register: `id` is reported back in events / status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub id: i32,
+    pub mods: u32,
+    pub vk: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinEvent {
-    HotkeyPressed,
+    HotkeyPressed(i32),
     SessionLocked,
-    HotkeyStatus(bool),
+    /// Registration result for one binding (`ok == false` => key combo already taken).
+    HotkeyStatus { id: i32, ok: bool },
 }
 
 struct BridgeState {
     tx: Sender<WinEvent>,
-    ctx: egui::Context,
+    /// Latest requested bindings (written by `set_hotkeys`, consumed on `WM_APP_SYNC_HOTKEYS`).
+    pending: Arc<Mutex<Vec<HotkeyBinding>>>,
+    /// Ids currently registered with the OS (only touched on the bridge thread).
+    registered: Mutex<Vec<i32>>,
 }
 
 /// Owns a hidden `HWND_MESSAGE` Win32 loop on a background thread for global hotkey
-/// (`WM_HOTKEY`) and workstation lock (`WM_WTSSESSION_CHANGE`) delivery without subclassing `winit`.
+/// (`WM_HOTKEY`) and workstation lock (`WM_WTSSESSION_CHANGE`) delivery.
 pub struct WinBridge {
     hwnd_raw: Arc<Mutex<isize>>,
+    pending: Arc<Mutex<Vec<HotkeyBinding>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -69,34 +88,41 @@ impl Drop for WinBridge {
 }
 
 impl WinBridge {
-    pub fn spawn(
-        ctx: egui::Context,
-        initial_mods: u32,
-        initial_vk: u32,
-    ) -> (Self, Receiver<WinEvent>) {
+    pub fn spawn(initial: Vec<HotkeyBinding>) -> (Self, Receiver<WinEvent>) {
         let (tx, rx) = unbounded();
         let hwnd_raw = Arc::new(Mutex::new(0isize));
         let hwnd_raw_clone = Arc::clone(&hwnd_raw);
+        let pending = Arc::new(Mutex::new(initial));
+        let pending_clone = Arc::clone(&pending);
 
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<isize>(1);
 
         let thread = thread::spawn(move || {
-            run_message_loop(tx, ctx, ready_tx, hwnd_raw_clone, initial_mods, initial_vk);
+            run_message_loop(tx, ready_tx, hwnd_raw_clone, pending_clone);
         });
 
         let _ = ready_rx.recv();
-        (Self { hwnd_raw, thread: Some(thread) }, rx)
+        (
+            Self {
+                hwnd_raw,
+                pending,
+                thread: Some(thread),
+            },
+            rx,
+        )
     }
 
-    pub fn set_hotkey(&self, mods: u32, vk: u32) {
+    /// Replaces the full set of registered global hotkeys (empty = unregister everything).
+    pub fn set_hotkeys(&self, bindings: Vec<HotkeyBinding>) {
+        *self.pending.lock().unwrap() = bindings;
         let raw = *self.hwnd_raw.lock().unwrap();
         if raw != 0 {
             unsafe {
                 let _ = PostMessageW(
                     HWND(raw as *mut _),
-                    WM_APP_SET_HOTKEY,
-                    WPARAM(mods as usize),
-                    LPARAM(vk as isize),
+                    WM_APP_SYNC_HOTKEYS,
+                    WPARAM(0),
+                    LPARAM(0),
                 );
             }
         }
@@ -105,11 +131,9 @@ impl WinBridge {
 
 fn run_message_loop(
     tx: Sender<WinEvent>,
-    ctx: egui::Context,
     ready_tx: Sender<isize>,
     hwnd_slot: Arc<Mutex<isize>>,
-    initial_mods: u32,
-    initial_vk: u32,
+    pending: Arc<Mutex<Vec<HotkeyBinding>>>,
 ) {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -124,7 +148,11 @@ fn run_message_loop(
         };
         let _ = RegisterClassExW(&wc);
 
-        let boxed = Box::new(BridgeState { tx, ctx });
+        let boxed = Box::new(BridgeState {
+            tx,
+            pending,
+            registered: Mutex::new(Vec::new()),
+        });
         let state_ptr = Box::into_raw(boxed);
 
         let hwnd = CreateWindowExW(
@@ -152,13 +180,8 @@ fn run_message_loop(
         *hwnd_slot.lock().unwrap() = hwnd.0 as isize;
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
-        // Register initial global hotkey
-        let _ = PostMessageW(
-            hwnd,
-            WM_APP_SET_HOTKEY,
-            WPARAM(initial_mods as usize),
-            LPARAM(initial_vk as isize),
-        );
+        // Register the initial hotkey set.
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_HOTKEYS, WPARAM(0), LPARAM(0));
         let _ = ready_tx.send(hwnd.0 as isize);
 
         let mut msg = MSG::default();
@@ -169,6 +192,22 @@ fn run_message_loop(
 
         *hwnd_slot.lock().unwrap() = 0;
         let _ = Box::from_raw(state_ptr);
+    }
+}
+
+unsafe fn sync_hotkeys(hwnd: HWND, state: &BridgeState) {
+    let mut registered = state.registered.lock().unwrap();
+    for id in registered.drain(..) {
+        let _ = UnregisterHotKey(hwnd, id);
+    }
+    let wanted = state.pending.lock().unwrap().clone();
+    for b in wanted {
+        let ok = b.vk != 0
+            && RegisterHotKey(hwnd, b.id, HOT_KEY_MODIFIERS(b.mods | MOD_NOREPEAT.0), b.vk).is_ok();
+        if ok {
+            registered.push(b.id);
+        }
+        let _ = state.tx.send(WinEvent::HotkeyStatus { id: b.id, ok });
     }
 }
 
@@ -193,32 +232,23 @@ unsafe extern "system" fn bridge_wnd_proc(
     if !ptr.is_null() {
         let state = &*ptr;
         match msg {
-            WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
-                let _ = state.tx.send(WinEvent::HotkeyPressed);
-                state.ctx.request_repaint();
+            WM_HOTKEY => {
+                let _ = state.tx.send(WinEvent::HotkeyPressed(wparam.0 as i32));
                 return LRESULT(0);
             }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => {
                 let _ = state.tx.send(WinEvent::SessionLocked);
-                state.ctx.request_repaint();
                 return LRESULT(0);
             }
-            WM_APP_SET_HOTKEY => {
-                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
-                let mods = wparam.0 as u32;
-                let vk = lparam.0 as u32;
-                let ok = if vk != 0 {
-                    RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0), vk)
-                        .is_ok()
-                } else {
-                    false
-                };
-                let _ = state.tx.send(WinEvent::HotkeyStatus(ok));
-                state.ctx.request_repaint();
+            WM_APP_SYNC_HOTKEYS => {
+                sync_hotkeys(hwnd, state);
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                let ids: Vec<i32> = state.registered.lock().unwrap().drain(..).collect();
+                for id in ids {
+                    let _ = UnregisterHotKey(hwnd, id);
+                }
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
@@ -337,6 +367,30 @@ pub fn apply_titlebar_dark_mode(hwnd_raw: isize, dark: bool) {
             &use_dark as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
+    }
+}
+
+/// Ensures the native Win32 caption bar and resize border are enabled on the main window.
+pub fn ensure_native_window_chrome(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let desired = style | (WS_CAPTION.0 as i32) | (WS_THICKFRAME.0 as i32);
+        if desired != style {
+            SetWindowLongW(hwnd, GWL_STYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 }
 

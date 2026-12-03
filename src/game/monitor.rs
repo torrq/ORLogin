@@ -1,3 +1,4 @@
+use crate::config::ServerType;
 use crate::game::addresses::ServerProfile;
 use crate::game::reader::ProcessReader;
 use std::collections::{BTreeSet, HashMap};
@@ -14,6 +15,9 @@ pub enum ClientState {
     NoAccess,
     AtLogin,
     InGame,
+    /// Client process of a server whose memory layout is not mapped yet (e.g. Midrate in v7).
+    /// Login typing is hard-blocked because the login screen cannot be verified.
+    Unmapped,
 }
 
 impl ClientState {
@@ -22,6 +26,7 @@ impl ClientState {
             ClientState::NoAccess => "No access",
             ClientState::AtLogin => "Login / Char select",
             ClientState::InGame => "In game",
+            ClientState::Unmapped => "Memory not mapped",
         }
     }
 }
@@ -45,6 +50,7 @@ impl LoginFieldFocus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientInfo {
+    pub server: ServerType,
     pub pid: u32,
     pub hwnd_raw: isize,
     pub state: ClientState,
@@ -64,23 +70,37 @@ impl ClientInfo {
     }
 }
 
+/// Watches OSRO client processes for every supported server type at once.
 pub struct ClientMonitor {
-    profile: ServerProfile,
+    servers: Vec<(ServerType, ServerProfile)>,
     readers: HashMap<u32, ProcessReader>,
     clients: Vec<ClientInfo>,
 }
 
 impl ClientMonitor {
-    pub fn new(profile: ServerProfile) -> Self {
+    pub fn new(servers: Vec<(ServerType, ServerProfile)>) -> Self {
         Self {
-            profile,
+            servers,
             readers: HashMap::new(),
             clients: Vec::new(),
         }
     }
 
-    pub fn profile(&self) -> ServerProfile {
-        self.profile
+    /// Monitor covering every server type this build knows how to find.
+    pub fn for_all_known_servers() -> Self {
+        Self::new(
+            ServerType::KNOWN
+                .iter()
+                .filter_map(|s| s.profile().map(|p| (s.clone(), p)))
+                .collect(),
+        )
+    }
+
+    pub fn profile_for(&self, server: &ServerType) -> Option<ServerProfile> {
+        self.servers
+            .iter()
+            .find(|(s, _)| s == server)
+            .map(|(_, p)| *p)
     }
 
     pub fn clients(&self) -> &[ClientInfo] {
@@ -92,22 +112,24 @@ impl ClientMonitor {
     }
 
     pub fn refresh(&mut self) -> &[ClientInfo] {
-        let alive = enumerate_matching_pids(self.profile.process_name);
+        // (pid, server) for every live matching process, ordered by pid.
+        let mut alive: Vec<(u32, ServerType, ServerProfile)> = Vec::new();
+        for (server, profile) in &self.servers {
+            for pid in enumerate_matching_pids(profile.process_name) {
+                alive.push((pid, server.clone(), *profile));
+            }
+        }
+        alive.sort_by_key(|(pid, _, _)| *pid);
 
         // Drop readers for processes that exited or disappeared.
         self.readers
-            .retain(|pid, reader| alive.contains(pid) && !reader.has_exited());
+            .retain(|pid, reader| alive.iter().any(|(p, _, _)| p == pid) && !reader.has_exited());
 
         let mut next = Vec::with_capacity(alive.len());
-        for pid in alive {
-            if !self.readers.contains_key(&pid) {
-                if let Some(reader) = ProcessReader::open(pid) {
-                    self.readers.insert(pid, reader);
-                }
-            }
-
+        for (pid, server, profile) in alive {
             let hwnd_raw = find_main_window(pid);
             let mut info = ClientInfo {
+                server,
                 pid,
                 hwnd_raw,
                 state: ClientState::NoAccess,
@@ -117,8 +139,20 @@ impl ClientMonitor {
                 char_slot: 0,
             };
 
+            if !profile.mapped {
+                // Nothing to read yet; still report the process so it shows up in the UI.
+                info.state = ClientState::Unmapped;
+                next.push(info);
+                continue;
+            }
+
+            if let std::collections::hash_map::Entry::Vacant(e) = self.readers.entry(pid) {
+                if let Some(reader) = ProcessReader::open(pid) {
+                    e.insert(reader);
+                }
+            }
             if let Some(reader) = self.readers.get(&pid) {
-                info.state = read_client_state(reader, &self.profile, &mut info);
+                info.state = read_client_state(reader, &profile, &mut info);
             }
             if info.state == ClientState::NoAccess {
                 self.readers.remove(&pid); // retry opening on next refresh
@@ -136,29 +170,20 @@ fn read_client_state(
     profile: &ServerProfile,
     info: &mut ClientInfo,
 ) -> ClientState {
-    let in_game = if profile.in_game_address != 0 {
-        reader.read_u32(profile.in_game_address)
-    } else {
-        None
-    };
-    let mode = if profile.mode_address != 0 {
-        reader.read_u32(profile.mode_address)
-    } else {
-        None
-    };
-    let online = if profile.online_address != 0 {
-        reader.read_u32(profile.online_address)
-    } else {
-        None
-    };
+    let read = |addr: u32| if addr != 0 { reader.read_u32(addr) } else { None };
+    let online = read(profile.online_address);
+    let in_game = read(profile.in_game_address);
+    let player_loaded = read(profile.player_loaded_address);
 
-    if in_game.is_none() && mode.is_none() && online.is_none() {
+    if online.is_none() && in_game.is_none() && player_loaded.is_none() {
         return ClientState::NoAccess;
     }
 
+    // `online` stays >0 across teleports/map transitions even when `in_game`/`player_loaded`
+    // momentarily drop to 0, preventing false "At Login" flashes while in-game.
     let is_online = online.is_some_and(|v| v > 0)
         || in_game.is_some_and(|v| v == 1)
-        || mode.is_some_and(|v| v == 2);
+        || player_loaded.is_some_and(|v| v == 1);
 
     if is_online {
         info.char_name = reader.read_cp1252_string(profile.name_address, 24);
@@ -172,7 +197,9 @@ fn read_client_state(
         return ClientState::InGame;
     }
 
-    info.login_focus = if profile.login_focus_address != 0 {
+    info.login_focus = if profile.focus_wnd_address != 0 {
+        read_edit_ctrl_focus(reader, profile.focus_wnd_address, profile.edit_ctrl_vtable)
+    } else if profile.login_focus_address != 0 {
         match reader.read_u32(profile.login_focus_address) {
             Some(5) => LoginFieldFocus::UserId,
             Some(0) => LoginFieldFocus::Password,
@@ -183,6 +210,24 @@ fn read_client_state(
     };
 
     ClientState::AtLogin
+}
+
+fn read_edit_ctrl_focus(
+    reader: &ProcessReader,
+    focus_wnd_address: u32,
+    expected_vtable: u32,
+) -> LoginFieldFocus {
+    let Some(ctrl) = reader.read_u32(focus_wnd_address).filter(|&p| p >= 0x0001_0000) else {
+        return LoginFieldFocus::Unknown;
+    };
+    if expected_vtable != 0 && reader.read_u32(ctrl) != Some(expected_vtable) {
+        return LoginFieldFocus::Unknown;
+    }
+    match reader.read_u32(ctrl.saturating_add(0x84)) {
+        Some(0) => LoginFieldFocus::UserId,
+        Some(_) => LoginFieldFocus::Password,
+        None => LoginFieldFocus::Unknown,
+    }
 }
 
 fn enumerate_matching_pids(process_name: &str) -> BTreeSet<u32> {

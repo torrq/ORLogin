@@ -1,4 +1,4 @@
-use crate::config::{InputMethod, LoginSequence, VaultSettings};
+use crate::config::{Hotkey, InputMethod, LoginSequence, ServerType, VaultSettings};
 use crate::security::crypto::{
     aes_gcm_decrypt, aes_gcm_encrypt, pbkdf2_sha256, random_bytes, CryptoError, K_KEY_SIZE,
     K_NONCE_SIZE, K_SALT_SIZE, K_TAG_SIZE,
@@ -15,7 +15,10 @@ const FORMAT_VERSION: u16 = 1;
 const KDF_PBKDF2: u16 = 1;
 const HEADER_SIZE: usize = 44;
 const PAYLOAD_VERSION_1: u32 = 1;
+#[allow(dead_code)]
 const PAYLOAD_VERSION_2: u32 = 2;
+/// v3 (ORLogin v7): per-account server type id + per-account hotkey.
+const PAYLOAD_VERSION_3: u32 = 3;
 const MAX_CIPHERTEXT: usize = 16 * 1024 * 1024;
 const MAX_ACCOUNTS: usize = 10_000;
 const MAX_FIELD_LEN: usize = 4096;
@@ -49,6 +52,10 @@ pub struct Account {
     pub label: String,
     pub username: String,
     pub password: ProtectedSecret,
+    /// Which game server this account logs into (HR for every pre-v7 account).
+    pub server: ServerType,
+    /// Optional per-account global hotkey that fires this account (default: none).
+    pub hotkey: Hotkey,
 }
 
 impl Drop for Account {
@@ -69,6 +76,8 @@ pub struct Vault {
     active: i32,
     settings: VaultSettings,
     has_settings: bool,
+    /// Payload version the vault was loaded from (0 = freshly created / not loaded).
+    loaded_payload_version: u32,
 }
 
 impl Drop for Vault {
@@ -89,6 +98,7 @@ impl Vault {
             active: -1,
             settings: VaultSettings::default(),
             has_settings: false,
+            loaded_payload_version: 0,
         }
     }
 
@@ -146,6 +156,13 @@ impl Vault {
         self.has_settings
     }
 
+    /// Path of the untouched pre-migration copy made when an older vault is upgraded.
+    pub fn pre_v7_backup_path(&self) -> PathBuf {
+        let mut p = self.path.as_os_str().to_os_string();
+        p.push(".pre-v7.bak");
+        PathBuf::from(p)
+    }
+
     pub fn create(&mut self, master: &[u8], initial_settings: VaultSettings) -> Result<(), VaultError> {
         self.lock();
 
@@ -163,6 +180,7 @@ impl Vault {
         self.active = -1;
         self.settings = initial_settings;
         self.has_settings = true;
+        self.loaded_payload_version = PAYLOAD_VERSION_3;
         self.unlocked = true;
 
         if let Err(e) = self.save() {
@@ -205,6 +223,18 @@ impl Vault {
             return Err(VaultError::CryptoError);
         }
         self.unlocked = true;
+
+        // Migrate pre-v7 payloads (v1/v2): keep an untouched copy of the old vault once, then
+        // rewrite in the v3 layout. All pre-v7 accounts are Highrate with no hotkey.
+        if self.loaded_payload_version < PAYLOAD_VERSION_3 {
+            let backup = self.pre_v7_backup_path();
+            if !backup.exists() {
+                let _ = fs::copy(&self.path, &backup);
+            }
+            if self.save().is_ok() {
+                self.loaded_payload_version = PAYLOAD_VERSION_3;
+            }
+        }
         Ok(())
     }
 
@@ -308,6 +338,7 @@ impl Vault {
         self.active = -1;
         self.settings = VaultSettings::default();
         self.has_settings = false;
+        self.loaded_payload_version = 0;
         self.unlocked = false;
     }
 
@@ -315,10 +346,11 @@ impl Vault {
         let mut estimate = 12 + 44;
         for a in &self.accounts {
             estimate += 12 + a.label.len() + a.username.len() + a.password.size();
+            estimate += 4 + a.server.id().len() + 8;
         }
 
         let mut b = SecureBytes::with_capacity(estimate).map_err(|_| VaultError::CryptoError)?;
-        append_u32(&mut b, PAYLOAD_VERSION_2)?;
+        append_u32(&mut b, PAYLOAD_VERSION_3)?;
         append_u32(&mut b, self.active as u32)?;
         append_u32(&mut b, self.accounts.len() as u32)?;
         for a in &self.accounts {
@@ -326,6 +358,10 @@ impl Vault {
             append_field(&mut b, a.username.as_bytes())?;
             let pw = a.password.reveal().map_err(|_| VaultError::CryptoError)?;
             append_field(&mut b, pw.as_slice())?;
+            // v3 per-account block: server id (string, forward-compatible) + hotkey.
+            append_field(&mut b, a.server.id().as_bytes())?;
+            append_u32(&mut b, a.hotkey.mods)?;
+            append_u32(&mut b, a.hotkey.vk)?;
         }
 
         // Authenticated security settings block (payload v2)
@@ -347,7 +383,7 @@ impl Vault {
     fn deserialize_payload(&mut self, plain: &[u8]) -> Result<(), VaultError> {
         let mut r = Reader { b: plain, pos: 0 };
         let version = r.read_u32().ok_or(VaultError::Corrupt)?;
-        if version != PAYLOAD_VERSION_1 && version != PAYLOAD_VERSION_2 {
+        if !(PAYLOAD_VERSION_1..=PAYLOAD_VERSION_3).contains(&version) {
             return Err(VaultError::Corrupt);
         }
         let active = r.read_u32().ok_or(VaultError::Corrupt)? as i32;
@@ -368,10 +404,22 @@ impl Vault {
             let password =
                 ProtectedSecret::from_slice(pw_bytes).map_err(|_| VaultError::CryptoError)?;
 
+            let (server, hotkey) = if version >= PAYLOAD_VERSION_3 {
+                let id_bytes = r.read_field().ok_or(VaultError::Corrupt)?;
+                let mods = r.read_u32().ok_or(VaultError::Corrupt)?;
+                let vk = r.read_u32().ok_or(VaultError::Corrupt)?;
+                let id = String::from_utf8(id_bytes.to_vec()).map_err(|_| VaultError::Corrupt)?;
+                (ServerType::from_id(&id), Hotkey::new(mods, vk))
+            } else {
+                (ServerType::Highrate, Hotkey::NONE)
+            };
+
             accounts.push(Account {
                 label,
                 username,
                 password,
+                server,
+                hotkey,
             });
         }
 
@@ -424,6 +472,7 @@ impl Vault {
 
         self.accounts = accounts;
         self.active = active;
+        self.loaded_payload_version = version;
         self.normalize_active();
         Ok(())
     }
@@ -557,10 +606,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let vault_path = dir.join("ORLogin.vault");
 
-        let mut initial = VaultSettings::default();
-        initial.key_delay_ms = 22;
-        initial.auto_lock_minutes = 30;
-        initial.input_method = InputMethod::SendInput;
+        let initial = VaultSettings {
+            key_delay_ms: 22,
+            auto_lock_minutes: 30,
+            input_method: InputMethod::SendInput,
+            ..Default::default()
+        };
 
         let mut v = Vault::new(vault_path.clone());
         v.create(b"MasterPass88", initial.clone()).unwrap();
@@ -570,6 +621,8 @@ mod tests {
             label: "Main".to_owned(),
             username: "torq_user".to_owned(),
             password: ProtectedSecret::from_slice(b"Pass!@#123").unwrap(),
+            server: ServerType::Midrate,
+            hotkey: Hotkey::new(crate::config::MOD_CONTROL, 0x70),
         });
         v.set_active_index(0);
         v.save().unwrap();
@@ -586,6 +639,11 @@ mod tests {
         assert_eq!(v2.settings(), &initial);
         assert_eq!(v2.accounts().len(), 1);
         assert_eq!(v2.accounts()[0].username, "torq_user");
+        assert_eq!(v2.accounts()[0].server, ServerType::Midrate);
+        assert_eq!(
+            v2.accounts()[0].hotkey,
+            Hotkey::new(crate::config::MOD_CONTROL, 0x70)
+        );
         assert_eq!(
             v2.accounts()[0].password.reveal().unwrap().as_slice(),
             b"Pass!@#123"
@@ -654,10 +712,16 @@ mod tests {
         fs::write(&vault_path, &out).unwrap();
 
         let mut v = Vault::new(vault_path.clone());
+        let original_bytes = out.clone();
         v.unlock(b"LegacyMaster8").unwrap();
         assert!(!v.has_loaded_settings());
         assert_eq!(v.accounts().len(), 1);
         assert_eq!(v.accounts()[0].label, "LegacyLabel");
+        // v1 -> v7 migration: Highrate, no hotkey, untouched pre-v7 backup kept, vault rewritten.
+        assert_eq!(v.accounts()[0].server, ServerType::Highrate);
+        assert!(!v.accounts()[0].hotkey.is_set());
+        assert_eq!(fs::read(v.pre_v7_backup_path()).unwrap(), original_bytes);
+        assert_ne!(fs::read(&vault_path).unwrap(), original_bytes);
         assert_eq!(
             v.accounts()[0].password.reveal().unwrap().as_slice(),
             b"legacy_pw"
@@ -665,6 +729,7 @@ mod tests {
         v.lock();
 
         // Tamper a byte in the nonce header (AAD) -> must fail authentication
+        let mut out = original_bytes.clone();
         out[29] ^= 0xFF;
         fs::write(&vault_path, &out).unwrap();
         let mut v_tampered = Vault::new(vault_path);

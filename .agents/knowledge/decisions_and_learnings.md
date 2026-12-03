@@ -112,5 +112,21 @@ This document records the architectural choices, reverse-engineering discoveries
 - **Single-Instance**: Named mutex `Local\ORLogin_SingleInstance_Mutex_B6D83D71` prevents duplicate processes from conflicting over the vault or hotkey; activates and restores the existing window if launched again.
 - **Compiler / Linker Mitigations**: Built with Control Flow Guard (`/guard:cf`), CET Shadow Stack (`/CETCOMPAT`), High-Entropy 64-bit ASLR (`/HIGHENTROPYVA`, `/DYNAMICBASE`), and DEP (`/NXCOMPAT`).
 
+---
+
+## 5. v7 Port (`gpui-kit` & Multi-Server Support)
+
+### 5.1 Desktop Framework Migration (`gpui-kit` / `gpui-fast`)
+- **Decision**: Ported the Rust UI from `eframe`/`egui` to `gpui-kit` `0.12.0` (`gpui-fast`, `component`, `assets`) with custom `TitleBar`, vector SVG assets, Dark & Light themes (`ThemePalette`), and persisted window bounds (`SavedWindowBounds` in `ORLogin.settings.json`, restored via `resolve_startup_bounds` and reset via Settings -> **Reset to Defaults**).
+- **SVG & Component Styling Invariants**:
+  - `TabVariant::Segmented` paints the selected tab's inner background using `tokens.background` (`p.base`) and its text using `tab_active_foreground`, so `tab_active_foreground` must match `p.text` (not `p.primary_text`) for Light theme contrast.
+  - Multi-color SVGs (`assets/icon.svg`) rasterized via `Image::from_bytes(ImageFormat::Svg, ...)` should use an explicit target `width`/`height` near 2x the display size (`96x96` for `48px`, `32x32` for `16px`) rather than `512x512` to avoid GPU downscale aliasing and dropped thin strokes.
+  - Theme-sensitive monochrome SVG icons (such as `Send`) provide dark/light variants (`SEND_SVG` vs `SEND_DARK_SVG`).
+
+### 5.2 Vault v3, Settings v7, and Multi-Hotkey Navigation
+- **Vault Payload v3**: Added per-account `ServerType` (`Highrate` `"HR"`, `Midrate` `"MR"`, `Other(String)`) and optional per-account `Hotkey`; v1/v2 vaults auto-migrate on unlock with a `.pre-v7.bak` backup.
+- **Settings v7**: Added `settingsVersion: 7`, `nextAccountHotkey`, `prevAccountHotkey`, `autoHideSeconds` (default `0`, 5–300s), `serverHrFirst` (default `true`), `windowBounds`, and `enter_delay_ms` default `475` ms.
+- **Input & Focus Verification**: Verified live `CModeMgr` and `g_windowMgr.focusWnd` -> `UIEditCtrl` (`+0x84` mask char) addresses for both Highrate and Midrate clients (see [`ro_memory_map.md`](ro_memory_map.md)), and updated `press_enter` to use foreground `SendInput` `VK_RETURN` (`30ms` settle) with `PostMessage` + `WM_CHAR '\r'` fallback.
+
 
 

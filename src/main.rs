@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
-use orlogin::app::ORLoginApp;
-use orlogin::config;
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    point, px, size, App, AppContext as _, Bounds, DisplayId, WindowBounds, WindowOptions,
+};
+use orlogin::app::{ORLoginApp, VERSION_LABEL};
+use orlogin::config::{
+    self, SavedWindowBounds, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
+};
 use orlogin::security::secure;
 use orlogin::storage;
-use orlogin::theme;
 use orlogin::win_bridge;
 use std::ffi::c_void;
-use std::sync::Arc;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::LibraryLoader::{
@@ -64,35 +67,95 @@ fn acquire_single_instance_mutex() -> Option<MutexGuard> {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn resolve_startup_bounds(
+    saved: Option<SavedWindowBounds>,
+    cx: &App,
+) -> (WindowBounds, Option<DisplayId>) {
+    let fallback = WindowBounds::centered(
+        None,
+        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+        cx,
+    );
+    let Some(wb) = saved.filter(|b| b.is_valid()) else {
+        return (fallback, None);
+    };
+    let rect = Bounds::new(
+        point(px(wb.x), px(wb.y)),
+        size(px(wb.width), px(wb.height)),
+    );
+    let displays = cx.displays();
+    let matched_display = if !displays.is_empty() {
+        let center = rect.center();
+        displays
+            .iter()
+            .find(|d| d.bounds().contains(&center))
+            .or_else(|| {
+                displays.iter().find(|d| {
+                    let vis = d.visible_bounds();
+                    let r_right = rect.origin.x + rect.size.width;
+                    let r_bottom = rect.origin.y + rect.size.height;
+                    let v_right = vis.origin.x + vis.size.width;
+                    let v_bottom = vis.origin.y + vis.size.height;
+                    r_right > vis.origin.x + px(40.0)
+                        && rect.origin.x < v_right - px(40.0)
+                        && r_bottom > vis.origin.y + px(40.0)
+                        && rect.origin.y < v_bottom - px(40.0)
+                })
+            })
+            .map(|d| d.id())
+    } else {
+        None
+    };
+    if !displays.is_empty() && matched_display.is_none() {
+        return (fallback, None);
+    }
+    let bounds = if wb.maximized {
+        WindowBounds::Maximized(rect)
+    } else {
+        WindowBounds::Windowed(rect)
+    };
+    (bounds, matched_display)
+}
+
+fn main() {
     apply_dll_search_hardening();
     secure::init_process_memory();
 
     let Some(_instance_guard) = acquire_single_instance_mutex() else {
-        return Ok(());
+        return;
     };
 
-    let window_title = "OSRO Login Helper v6";
     let storage_dir = storage::get_storage_dir();
-    let settings = config::load_settings(&storage_dir.join("ORLogin.settings.json"));
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(window_title)
-        .with_inner_size([880.0, 720.0])
-        .with_min_inner_size([720.0, 560.0]);
-    if let Some(icon) = theme::rasterize_app_icon_svg(include_bytes!("../assets/icon.svg"), 256) {
-        viewport = viewport.with_icon(Arc::new(icon));
+    let settings_path = storage_dir.join("ORLogin.settings.json");
+    let settings = config::load_settings(&settings_path);
+    if config::settings_file_needs_migration(&settings_path) {
+        let _ = config::save_settings(&settings_path, &settings);
     }
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        ..Default::default()
-    };
+    let window_title = format!("OSRO Login Helper {VERSION_LABEL}");
 
-    eframe::run_native(
-        "ORLogin",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(ORLoginApp::new(cc, storage_dir, settings)))),
-    )
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+
+            let (bounds, display_id) = resolve_startup_bounds(settings.window_bounds, cx);
+            let options = WindowOptions {
+                window_bounds: Some(bounds),
+                display_id,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: true,
+                ..TitleBar::window_options()
+            };
+            let _ = window_title;
+
+            let storage_dir = storage_dir.clone();
+            let settings = settings.clone();
+
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ORLoginApp::new(window, cx, storage_dir, settings))
+            })
+            .expect("failed to open OSRO Login Helper window");
+        });
 }
