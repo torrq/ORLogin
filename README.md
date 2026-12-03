@@ -4,7 +4,10 @@ A secure, high-performance login helper for **Oldschool Ragnarok Online (OSRO)**
 
 ---
 
-<img width="862" height="709" alt="image" src="https://github.com/user-attachments/assets/3ad52a8f-6083-4148-986b-aab784dfc8a2" />
+<img width="887" height="666" alt="image" src="https://github.com/user-attachments/assets/efb5c91f-6562-4649-9681-bcfcd7958322" />
+
+<img width="887" height="666" alt="image" src="https://github.com/user-attachments/assets/d965341b-d6fb-46b5-95d4-b12a9747b58f" />
+
 
 ## Features
 
